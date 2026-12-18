@@ -60,9 +60,6 @@ DEFAULT_TEMPLATE = """# 【〇〇区・選挙区カルテ】
 if "karte_content" not in st.session_state:
     st.session_state.karte_content = DEFAULT_TEMPLATE
 
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
-
 # ---------------------------------------------------------
 # サイドバー設定
 # ---------------------------------------------------------
@@ -78,11 +75,14 @@ with st.sidebar:
     st.markdown("---")
     if st.button("🔄 テンプレートを初期状態に戻す"):
         st.session_state.karte_content = DEFAULT_TEMPLATE.replace("〇〇区", target_city).replace("〇〇市", target_city)
+        if "karte_editor" in st.session_state:
+            st.session_state.karte_editor = st.session_state.karte_content
         st.success("テンプレートをリセットしました")
+        st.rerun()
 
     st.markdown("---")
     st.markdown("### 💡 役割分担ガイド")
-    st.caption("**デジ編**: AIで資料を解析し、たたき台を作成")
+    st.caption("**デジ編**: AIで資料を解析し、要約と出典を原稿に自動反映")
     st.caption("**各支局**: 肌感覚とのズレ・事実関係の目利きと仕上げ")
 
 # ---------------------------------------------------------
@@ -94,34 +94,38 @@ left_col, right_col = st.columns([1, 1])
 # 【左ペイン】データ収集・AIアシスタント
 # =========================================================
 with left_col:
-    st.header("💡 AI抽出アシスタント")
+    st.header("💡 AI抽出・要約アシスタント")
     
     if not api_key:
-        st.warning("⚠️ `GEMINI_API_KEY` 環境変数が設定されていません。AI自動抽出機能を使用するにはAPIキーを設定してください。")
+        st.warning("⚠️ `GEMINI_API_KEY` が設定されていません。")
 
-    selected_pillar = st.radio(
-        "作業セクションを選択",
+    selected_pillar = st.selectbox(
+        "反映先のセクションを選択",
         [
-            "① 街の現在地（人口・財政・最下位票差）",
-            "② 暮らしと交通の困りごと（再開発・バス減便等）",
-            "③ 首長と行政の4年間（公約・隣接比較・3つの火種）",
-            "④ 議会のリアル（会派変遷・議案賛否・情報公開度）"
-        ],
-        horizontal=False
+            "## 1. 街の現在地",
+            "## 2. 暮らしと交通の困りごと",
+            "## 3. 首長と行政の4年間",
+            "## 4. 議会のリアル（保存版データ）"
+        ]
+    )
+
+    source_url = st.text_input(
+        "🔗 出典URL または 資料名・議事録名",
+        placeholder="例: https://www.city.setagaya.lg.jp/... または 2026年第3回定例会議事録"
     )
 
     source_text = st.text_area(
-        "公開資料・議事録・パブコメ・選挙結果等のテキストを貼り付け",
-        height=200,
-        placeholder="自治体のHPや議事録、ニュース記事、選挙結果などのテキストを入力してください..."
+        "📄 公開資料・議事録・パブコメ・選挙結果等のテキスト",
+        height=220,
+        placeholder="自治体HPや議事録、ニュース記事、選挙結果などのテキストを貼り付けてください..."
     )
 
-    col_btn1, col_btn2 = st.columns([1, 1])
-    with col_btn1:
-        generate_btn = st.button("🤖 AIで要点を抽出・要約", use_container_width=True)
+    generate_btn = st.button("🤖 要約抽出して右側エディタに自動反映", type="primary", use_container_width=True)
 
     if generate_btn and source_text and client:
-        with st.spinner("資料を解析して要素を抽出中..."):
+        with st.spinner("資料を解析してエディタに反映中..."):
+            url_info = f"\n出典URL/資料名: {source_url}" if source_url else "\n出典URL/資料名: 未指定"
+            
             prompt = f"""
 あなたは新聞社の優秀なデジタル編集部記者です。
 以下の公開資料・一次情報から、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
@@ -135,6 +139,10 @@ with left_col:
 - 住民目線での暮らしの課題（交通、再開発など）と行政・議会の動きを紐付ける
 - 対立点がある場合は賛否双方の根拠を客観的に整理する
 
+【出力フォーマット要求】
+- 箇条書きで分かりやすく整理してください。
+- 末尾に必ず `[出典: {source_url if source_url else '一次資料'}]` を付記してください。
+
 【入力資料】
 {source_text}
 """
@@ -146,17 +154,30 @@ with left_col:
                         temperature=0.2,
                     )
                 )
-                st.session_state.latest_result = response.text
-                st.session_state.chat_history.append({"role": "AI", "content": response.text})
+                
+                ai_output = response.text.strip()
+                
+                # エディタ本文の指定セクション末尾にAI抽出結果を挿入する処理
+                current_text = st.session_state.karte_content
+                target_heading = selected_pillar
+                
+                if target_heading in current_text:
+                    # 対象セクションの見出しの下に挿入
+                    parts = current_text.split(target_heading, 1)
+                    updated_text = f"{parts[0]}{target_heading}\n{ai_output}\n\n{parts[1].lstrip()}"
+                else:
+                    # 見出しが見つからない場合は末尾に追記
+                    updated_text = f"{current_text}\n\n{target_heading}\n{ai_output}"
+                
+                # セッション状態を更新
+                st.session_state.karte_content = updated_text
+                st.session_state.karte_editor = updated_text
+                
+                st.success("✨ エディタに要約と出典を反映しました！")
+                st.rerun()
+
             except Exception as e:
                 st.error(f"APIエラーが発生しました: {e}")
-
-    # 抽出結果の表示と反映オプション
-    if "latest_result" in st.session_state and st.session_state.latest_result:
-        st.markdown("### 📝 AI抽出結果")
-        st.info(st.session_state.latest_result)
-        
-        st.caption("※ 上記の結果を元に、右側のエディタに直接加筆・補正してください。")
 
 # =========================================================
 # 【右ペイン】選挙区カルテ リアルタイムエディタ
@@ -168,7 +189,7 @@ with right_col:
     edited_text = st.text_area(
         "カルテ本文（Markdown形式）",
         value=st.session_state.karte_content,
-        height=600,
+        height=650,
         key="karte_editor"
     )
     st.session_state.karte_content = edited_text
