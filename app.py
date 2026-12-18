@@ -1,6 +1,7 @@
 import os
 import io
 import re
+import time
 from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
@@ -101,7 +102,6 @@ def scrape_url_deep_hierarchy(base_url, max_depth=2, max_pages=20):
                     full_url = urljoin(current_url, href)
                     parsed_full = urlparse(full_url)
                     
-                    # 同一ホストかつベースパス配下（またはPDFリンク）のみを探索キューに追加
                     if parsed_full.netloc == parsed_base.netloc:
                         if parsed_full.path.startswith(parsed_base.path) or full_url.lower().endswith(".pdf"):
                             if full_url not in visited_urls:
@@ -110,7 +110,103 @@ def scrape_url_deep_hierarchy(base_url, max_depth=2, max_pages=20):
         except Exception as e:
             scraped_texts.append(f"※ 取得エラー ({current_url}): {e}")
 
-    return "\n\n".join(scraped_texts), list(visited_urls)
+    return scraped_texts, list(visited_urls)
+
+# ---------------------------------------------------------
+# 大容量テキストの自動分割＆リトライ処理関数
+# ---------------------------------------------------------
+def process_text_in_chunks_with_retry(client, target_city, selected_pillar, selected_source_url, scraped_texts_list):
+    """
+    大容量のテキストリストを安全なサイズ（約150,000文字/チャンク）に分割し、
+    429エラーが発生した場合は自動待機して全完走させます。
+    """
+    CHUNK_SIZE_LIMIT = 150000  # 1回のAPI呼出で送信する最大文字数
+    
+    # テキストブロックを結合してチャンクを作成
+    chunks = []
+    current_chunk = ""
+    
+    for text_block in scraped_texts_list:
+        if len(current_chunk) + len(text_block) > CHUNK_SIZE_LIMIT:
+            if current_chunk:
+                chunks.append(current_chunk)
+            current_chunk = text_block
+        else:
+            current_chunk += "\n\n" + text_block
+            
+    if current_chunk:
+        chunks.append(current_chunk)
+        
+    extracted_outputs = []
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+
+    for idx, chunk_text in enumerate(chunks):
+        status_text.text(f"⏳ 処理中: チャンク {idx + 1} / {len(chunks)} を解析中...")
+        progress_bar.progress((idx) / len(chunks))
+        
+        prompt = f"""
+あなたは新聞社の厳格な事実確認を行うデジタル編集部記者です。
+以下に提供された【Web・PDF取得テキスト（パート {idx + 1}/{len(chunks)}）】のみを唯一の根拠として、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
+
+【最重要ルール（厳守）】
+1. **情報源の完全限定**:
+   抽出内容は、以下に提示する【Web・PDF取得テキスト】内に直接書かれている事実・数値のみを使用してください。
+   あなたの一般的な知識、外部Web検索結果、予測、推測による補完は絶対に禁止します。
+2. **未記載事項の扱い**:
+   【対象セクション】に関する有用な情報が取得テキストに含まれていない場合は、無理に抽出せず「該当記述なし」としてください。
+3. **正確な数値と客観性**:
+   人口、財政、票差などの数値はテキスト内の表記を厳密に引用してください。
+
+【対象セクション】
+{selected_pillar}
+
+【指定出典URL】
+{selected_source_url}
+
+【出力フォーマット】
+- 箇条書きで分かりやすく整理してください。
+
+【Web・PDF取得テキスト】
+{chunk_text}
+"""
+        max_retries = 5
+        retry_delay = 50  # 429発生時の標準待機時間（秒）
+
+        for attempt in range(max_retries):
+            try:
+                # モデルは gemini-3.5-flash-lite に固定
+                response = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                    )
+                )
+                
+                output = response.text.strip()
+                if "該当記述なし" not in output:
+                    extracted_outputs.append(output)
+                break  # 成功したらループ脱出
+                
+            except Exception as e:
+                err_msg = str(e)
+                if ("429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg) and attempt < max_retries - 1:
+                    status_text.warning(f"⚠️ API利用制限に達したため、{retry_delay}秒間スリープして自動再試行します... (試行 {attempt + 1}/{max_retries})")
+                    time.sleep(retry_delay)
+                else:
+                    st.error(f"チャンク {idx + 1} の処理中にエラーが発生しました: {e}")
+                    break
+
+    progress_bar.progress(1.0)
+    status_text.empty()
+    
+    if not extracted_outputs:
+        return "※指定された全ページのデータ内に該当セクションに関する記述は見つかりませんでした。"
+        
+    combined_result = "\n\n".join(extracted_outputs)
+    combined_result += f"\n\n[出典: {selected_source_url}]"
+    return combined_result
 
 # ---------------------------------------------------------
 # 自治体・議会 URL マスタ
@@ -147,7 +243,7 @@ CITY_URL_MASTER = {
 }
 
 # ---------------------------------------------------------
-# デフォルトテンプレートの定義
+# デフォルトテンプレート
 # ---------------------------------------------------------
 DEFAULT_TEMPLATE = """# 【〇〇区・選挙区カルテ】
 **見出し案：** 路線バス減便にふるさと納税流出…「17会派」の議会はどう動いたか
@@ -276,7 +372,6 @@ with left_col:
         ]
     )
 
-    # 深い階層の探索設定（max_depth: 最大10, max_pages: 最大1000）
     col_depth1, col_depth2 = st.columns(2)
     with col_depth1:
         max_depth = st.slider("探索するリンク階層の深さ (Depth)", min_value=1, max_value=10, value=2)
@@ -288,70 +383,37 @@ with left_col:
     if generate_btn and selected_source_url and client:
         with st.spinner(f"[{selected_source_url}] および階層深さ{max_depth}までの関連ページ/PDFを取得中..."):
             
-            scraped_content, visited_urls = scrape_url_deep_hierarchy(
+            scraped_texts_list, visited_urls = scrape_url_deep_hierarchy(
                 base_url=selected_source_url,
                 max_depth=max_depth,
                 max_pages=max_pages
             )
             
-            st.info(f"合計 {len(visited_urls)} 件のWebページ・PDFファイルからテキストを取得しました。")
+            st.info(f"合計 {len(visited_urls)} 件のWebページ・PDFファイルからテキストを取得しました。処理を開始します。")
 
-        with st.spinner("取得テキストをGeminiで要約・抽出中..."):
-            
-            prompt = f"""
-あなたは新聞社の厳格な事実確認を行うデジタル編集部記者です。
-以下に提供された【Web・PDF取得テキスト】のみを唯一の根拠として、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
-
-【最重要ルール（厳守）】
-1. **情報源の完全限定**:
-   抽出内容は、以下に提示する【Web・PDF取得テキスト】内に直接書かれている事実・数値のみを使用してください。
-   あなたの一般的な知識、外部Web検索結果、予測、推測による補完は絶対に禁止します。
-2. **未記載事項の扱い**:
-   【対象セクション】に関する情報が取得テキストに含まれていない場合は、決して捏造や推測をせず、「※深層巡回データ内に該当記述なし」と明確に記載してください。
-3. **正確な数値と客観性**:
-   人口、財政、票差などの数値はテキスト内の表記を厳密に引用してください。
-
-【対象セクション】
-{selected_pillar}
-
-【指定出典URL】
-{selected_source_url}
-
-【出力フォーマット】
-- 箇条書きで分かりやすく整理してください。
-- 各項目の末尾または全体の末尾に必ず `[出典: {selected_source_url}]` を付記してください。
-
-【Web・PDF取得テキスト】
-{scraped_content}
-"""
-            try:
-                response = client.models.generate_content(
-                    model="gemini-3.5-flash-lite",
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=0.0,
-                    )
-                )
-                
-                ai_output = response.text.strip()
-                
-                current_text = st.session_state.karte_content
-                target_heading = selected_pillar
-                
-                if target_heading in current_text:
-                    parts = current_text.split(target_heading, 1)
-                    updated_text = f"{parts[0]}{target_heading}\n{ai_output}\n\n{parts[1].lstrip()}"
-                else:
-                    updated_text = f"{current_text}\n\n{target_heading}\n{ai_output}"
-                
-                st.session_state.karte_content = updated_text
-                st.session_state.karte_editor = updated_text
-                
-                st.success("✨ 深層データを抽出してエディタへ反映しました！")
-                st.rerun()
-
-            except Exception as e:
-                st.error(f"APIエラーが発生しました: {e}")
+        # 自動チャンク分割＆429エラー自動スリープ待機付きの要約処理
+        ai_output = process_text_in_chunks_with_retry(
+            client=client,
+            target_city=target_city,
+            selected_pillar=selected_pillar,
+            selected_source_url=selected_source_url,
+            scraped_texts_list=scraped_texts_list
+        )
+        
+        current_text = st.session_state.karte_content
+        target_heading = selected_pillar
+        
+        if target_heading in current_text:
+            parts = current_text.split(target_heading, 1)
+            updated_text = f"{parts[0]}{target_heading}\n{ai_output}\n\n{parts[1].lstrip()}"
+        else:
+            updated_text = f"{current_text}\n\n{target_heading}\n{ai_output}"
+        
+        st.session_state.karte_content = updated_text
+        st.session_state.karte_editor = updated_text
+        
+        st.success("✨ 分割・完走処理が完了し、要約内容をエディタへ反映しました！")
+        st.rerun()
 
 # =========================================================
 # 【右ペイン】選挙区カルテ リアルタイムエディタ
