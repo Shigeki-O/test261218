@@ -20,7 +20,7 @@ api_key = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
 
 # ---------------------------------------------------------
-# 自治体・議会 URL マスタ
+# 自治体・議会 URL マスタ（初期値）
 # ---------------------------------------------------------
 CITY_URL_MASTER = {
     "世田谷区": {
@@ -104,13 +104,8 @@ with st.sidebar:
         list(CITY_URL_MASTER.keys()) + ["その他（手動入力）"]
     )
     
-    custom_official_url = ""
-    custom_assembly_url = ""
-    
     if target_city == "その他（手動入力）":
         target_city = st.text_input("自治体名を入力", value="〇〇市")
-        custom_official_url = st.text_input("自治体公式HP URL", value="https://")
-        custom_assembly_url = st.text_input("自治体議会HP URL", value="https://")
 
     st.markdown("---")
     if st.button("🔄 テンプレートを初期状態に戻す"):
@@ -131,7 +126,7 @@ with st.sidebar:
 left_col, right_col = st.columns([1, 1])
 
 # =========================================================
-# 【左ペイン】データ収集・URL候補提示・AIアシスタント
+# 【左ペイン】データ収集・URL編集・AIアシスタント
 # =========================================================
 with left_col:
     st.header("💡 AI抽出・要約アシスタント")
@@ -139,35 +134,41 @@ with left_col:
     if not api_key:
         st.warning("⚠️ `GEMINI_API_KEY` が設定されていません。")
 
-    # 選択された自治体の候補URLを取得
-    if target_city in CITY_URL_MASTER:
-        official_url = CITY_URL_MASTER[target_city]["official"]
-        assembly_url = CITY_URL_MASTER[target_city]["assembly"]
-    else:
-        official_url = custom_official_url
-        assembly_url = custom_assembly_url
+    # 初期URLの取得
+    default_official = CITY_URL_MASTER.get(target_city, {}).get("official", "https://")
+    default_assembly = CITY_URL_MASTER.get(target_city, {}).get("assembly", "https://")
 
-    st.markdown(f"### 📍 **{target_city}** の推奨参照URL")
+    st.markdown(f"### 📍 **{target_city}** の参照URL設定・修正")
     
-    # ユーザーがどの公式URLを参照元にするか選択するラジオボタン
+    # URL編集フィールド（変更があった場合はリアルタイムで上書き保存）
+    official_url_input = st.text_input(
+        "🏛️ 自治体公式Webサイト URL（修正可能）",
+        value=default_official,
+        key=f"official_url_{target_city}"
+    )
+    
+    assembly_url_input = st.text_input(
+        "🏛️ 議会公式Webサイト URL（修正可能）",
+        value=default_assembly,
+        key=f"assembly_url_{target_city}"
+    )
+
+    # 出典として採用するURLの選択
     url_option = st.radio(
-        "出典URLとして選択（クリックして該当サイトを開けます）",
+        "出典URLとして使用するものを選択",
         [
-            f"🏛️ 自治体公式Webサイト: {official_url}",
-            f"🏛️ 議会公式Webサイト: {assembly_url}",
-            "🔗 その他の個別ページURL（下で入力）"
+            f"自治体公式: {official_url_input}",
+            f"議会公式: {assembly_url_input}",
+            "🔗 その他の個別ページURL（下に入力）"
         ]
     )
 
-    # 選択されたURL文字列の抽出処理
     selected_source_url = ""
-    if "自治体公式Webサイト" in url_option:
-        selected_source_url = official_url
-    elif "議会公式Webサイト" in url_option:
-        selected_source_url = assembly_url
-    
-    # 手動入力が選択された場合
-    if "その他の個別ページURL" in url_option:
+    if "自治体公式" in url_option:
+        selected_source_url = official_url_input
+    elif "議会公式" in url_option:
+        selected_source_url = assembly_url_input
+    else:
         selected_source_url = st.text_input(
             "個別ページ/議事録PDFのURLを入力",
             placeholder="https://..."
@@ -198,7 +199,6 @@ with left_col:
     if generate_btn and source_text and client:
         with st.spinner("資料を解析してエディタに反映中..."):
             
-            # 厳格な情報ソース限定指示（Strict Grounding）を含めたプロンプト
             prompt = f"""
 あなたは新聞社の厳格な事実確認を行うデジタル編集部記者です。
 以下の「提示資料テキスト」のみを唯一の根拠として、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
@@ -230,7 +230,7 @@ with left_col:
                     model="gemini-3.5-flash-lite",
                     contents=prompt,
                     config=types.GenerateContentConfig(
-                        temperature=0.0,  # 厳密性を高めるためランダム性を排除
+                        temperature=0.0,
                     )
                 )
                 
@@ -250,7 +250,7 @@ with left_col:
                 st.session_state.karte_content = updated_text
                 st.session_state.karte_editor = updated_text
                 
-                st.success("✨ 厳格な根拠に基づきエディタへ反映しました！")
+                st.success("✨ 修正されたURLと厳格な根拠に基づきエディタへ反映しました！")
                 st.rerun()
 
             except Exception as e:
