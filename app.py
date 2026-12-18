@@ -1,4 +1,5 @@
 import os
+import io
 import re
 from urllib.parse import urljoin, urlparse
 import requests
@@ -6,6 +7,12 @@ from bs4 import BeautifulSoup
 import streamlit as st
 from google import genai
 from google.genai import types
+
+# PDF解析ライブラリ（pypdf）の読み込み
+try:
+    import pypdf
+except ImportError:
+    pypdf = None
 
 # ---------------------------------------------------------
 # 画面設定
@@ -24,11 +31,26 @@ api_key = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
 
 # ---------------------------------------------------------
-# Webスクレイピング関数（URLとその配下ページからのテキスト抽出）
+# 深い階層・PDF対応型 Webスクレイピング関数
 # ---------------------------------------------------------
-def scrape_url_and_children(base_url, max_depth=1, max_pages=5):
+def extract_text_from_pdf(pdf_bytes):
+    """PDFのバイナリからテキストを抽出します"""
+    if not pypdf:
+        return "[PDF解析ライブラリ(pypdf)が未インストールのためテキスト抽出スキップ]"
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        text = ""
+        for page in reader.pages[:15]:  # 先頭15ページまでを取得
+            extracted = page.extract_text()
+            if extracted:
+                text += extracted + "\n"
+        return text.strip()
+    except Exception as e:
+        return f"[PDFテキスト抽出エラー: {e}]"
+
+def scrape_url_deep_hierarchy(base_url, max_depth=2, max_pages=20):
     """
-    指定されたURLとその配下（同一ドメイン・同一パス配下）のリンクを辿ってテキストを抽出します。
+    指定されたURLとその配下ページ・PDFなどの深層リンクを自動探索してテキストを抽出します。
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -36,7 +58,7 @@ def scrape_url_and_children(base_url, max_depth=1, max_pages=5):
     
     parsed_base = urlparse(base_url)
     visited_urls = set()
-    to_visit = [(base_url, 0)]
+    to_visit = [(base_url, 0)]  # (URL, 現在の階層)
     scraped_texts = []
 
     while to_visit and len(visited_urls) < max_pages:
@@ -48,39 +70,45 @@ def scrape_url_and_children(base_url, max_depth=1, max_pages=5):
         visited_urls.add(current_url)
         
         try:
-            res = requests.get(current_url, headers=headers, timeout=8)
-            res.encoding = res.apparent_encoding
+            res = requests.get(current_url, headers=headers, timeout=10)
             
+            # PDFファイルの場合
+            if current_url.lower().endswith(".pdf") or "application/pdf" in res.headers.get("Content-Type", ""):
+                pdf_text = extract_text_from_pdf(res.content)
+                scraped_texts.append(f"--- [PDFファイル] 取得ページ: {current_url} ---\n{pdf_text[:4000]}")
+                continue
+
+            res.encoding = res.apparent_encoding
             if res.status_code != 200:
                 continue
                 
             soup = BeautifulSoup(res.text, "html.parser")
             
-            # 不要なタグ（スクリプト、スタイル、ナビゲーション等）を除去
+            # 不要タグ除去
             for tag in soup(["script", "style", "nav", "footer", "header", "iframe", "noscript"]):
                 tag.decompose()
                 
             text = soup.get_text(separator="\n")
-            # 空白行の整理
             lines = [line.strip() for line in text.splitlines() if line.strip()]
             cleaned_text = "\n".join(lines)
             
-            scraped_texts.append(f"--- 取得ページ: {current_url} ---\n{cleaned_text[:3000]}") # 1ページ当たり3,000文字程度を保持
+            scraped_texts.append(f"--- 取得ページ (階層 {depth}): {current_url} ---\n{cleaned_text[:3500]}")
             
-            # 配下ページのリンク収集（max_depthの範囲内）
+            # 深い階層のリンク探索
             if depth < max_depth:
                 for a_tag in soup.find_all("a", href=True):
                     href = a_tag["href"]
                     full_url = urljoin(current_url, href)
                     parsed_full = urlparse(full_url)
                     
-                    # 同一ホストかつ配下パスに含まれるリンクのみを追跡
-                    if parsed_full.netloc == parsed_base.netloc and parsed_full.path.startswith(parsed_base.path):
-                        if full_url not in visited_urls:
-                            to_visit.append((full_url, depth + 1))
+                    # 同一ホストかつベースパス配下（またはPDFリンク）のみを探索キューに追加
+                    if parsed_full.netloc == parsed_base.netloc:
+                        if parsed_full.path.startswith(parsed_base.path) or full_url.lower().endswith(".pdf"):
+                            if full_url not in visited_urls:
+                                to_visit.append((full_url, depth + 1))
                             
         except Exception as e:
-            scraped_texts.append(f"※ 取得失敗 ({current_url}): {e}")
+            scraped_texts.append(f"※ 取得エラー ({current_url}): {e}")
 
     return "\n\n".join(scraped_texts), list(visited_urls)
 
@@ -182,7 +210,7 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("### 💡 役割分担ガイド")
-    st.caption("**デジ編**: 提示URLの自動巡回スクレイピングとAI要約")
+    st.caption("**デジ編**: 深層Web巡回・PDF解析とAI要約の自動作成")
     st.caption("**各支局**: 肌感覚とのズレ・事実関係の目利きと仕上げ")
 
 # ---------------------------------------------------------
@@ -194,7 +222,7 @@ left_col, right_col = st.columns([1, 1])
 # 【左ペイン】自動スクレイピング・AIアシスタント
 # =========================================================
 with left_col:
-    st.header("💡 参照URL自動スクレイピング & 要約")
+    st.header("💡 深層参照URL自動スクレイピング & 要約")
     
     if not api_key:
         st.warning("⚠️ `GEMINI_API_KEY` が設定されていません。")
@@ -202,16 +230,16 @@ with left_col:
     default_official = CITY_URL_MASTER.get(target_city, {}).get("official", "https://")
     default_assembly = CITY_URL_MASTER.get(target_city, {}).get("assembly", "https://")
 
-    st.markdown(f"### 📍 **{target_city}** の参照URL設定")
+    st.markdown(f"### 📍 **{target_city}** の参照URL設定・修正")
     
     official_url_input = st.text_input(
-        "🏛️ 自治体公式Webサイト URL",
+        "🏛️ 自治体公式Webサイト URL（編集可）",
         value=default_official,
         key=f"official_url_{target_city}"
     )
     
     assembly_url_input = st.text_input(
-        "🏛️ 議会公式Webサイト URL",
+        "🏛️ 議会公式Webサイト URL（編集可）",
         value=default_assembly,
         key=f"assembly_url_{target_city}"
     )
@@ -232,7 +260,7 @@ with left_col:
         selected_source_url = assembly_url_input
     else:
         selected_source_url = st.text_input(
-            "個別ページ/特設ページのURLを入力",
+            "個別ページ/深層PDFのURLを入力",
             placeholder="https://..."
         )
 
@@ -248,34 +276,38 @@ with left_col:
         ]
     )
 
-    max_pages = st.slider("巡回取得する配下ページの最大数", min_value=1, max_value=10, value=3)
+    # 深い階層の探索設定（max_depth: 最大10, max_pages: 最大1000）
+    col_depth1, col_depth2 = st.columns(2)
+    with col_depth1:
+        max_depth = st.slider("探索するリンク階層の深さ (Depth)", min_value=1, max_value=10, value=2)
+    with col_depth2:
+        max_pages = st.slider("最大取得ページ・ファイル数", min_value=1, max_value=1000, value=20)
 
-    generate_btn = st.button("🌐 Webサイトを自動取得して要約反映", type="primary", use_container_width=True)
+    generate_btn = st.button("🌐 深層Web・PDFを自動走査して要約反映", type="primary", use_container_width=True)
 
     if generate_btn and selected_source_url and client:
-        with st.spinner(f"[{selected_source_url}] および配下ページをスクレイピング中..."):
+        with st.spinner(f"[{selected_source_url}] および階層深さ{max_depth}までの関連ページ/PDFを取得中..."):
             
-            # 自動スクレイピング処理の実行
-            scraped_content, visited_urls = scrape_url_and_children(
+            scraped_content, visited_urls = scrape_url_deep_hierarchy(
                 base_url=selected_source_url,
-                max_depth=1,
+                max_depth=max_depth,
                 max_pages=max_pages
             )
             
-            st.info(f"合計 {len(visited_urls)} ページからテキストを正常に取得しました。")
+            st.info(f"合計 {len(visited_urls)} 件のWebページ・PDFファイルからテキストを取得しました。")
 
-        with st.spinner("取得したテキストをGeminiで要約・整理中..."):
+        with st.spinner("取得テキストをGeminiで要約・抽出中..."):
             
             prompt = f"""
 あなたは新聞社の厳格な事実確認を行うデジタル編集部記者です。
-以下に提供された【Webスクレイピング取得テキスト】のみを唯一の根拠として、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
+以下に提供された【Web・PDF取得テキスト】のみを唯一の根拠として、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
 
 【最重要ルール（厳守）】
 1. **情報源の完全限定**:
-   抽出内容は、以下に提示する【Webスクレイピング取得テキスト】内に直接書かれている事実・数値のみを使用してください。
+   抽出内容は、以下に提示する【Web・PDF取得テキスト】内に直接書かれている事実・数値のみを使用してください。
    あなたの一般的な知識、外部Web検索結果、予測、推測による補完は絶対に禁止します。
 2. **未記載事項の扱い**:
-   【対象セクション】に関する情報が取得テキストに含まれていない場合は、決して捏造や推測をせず、「※巡回ページ内に該当記述なし」と明確に記載してください。
+   【対象セクション】に関する情報が取得テキストに含まれていない場合は、決して捏造や推測をせず、「※深層巡回データ内に該当記述なし」と明確に記載してください。
 3. **正確な数値と客観性**:
    人口、財政、票差などの数値はテキスト内の表記を厳密に引用してください。
 
@@ -289,7 +321,7 @@ with left_col:
 - 箇条書きで分かりやすく整理してください。
 - 各項目の末尾または全体の末尾に必ず `[出典: {selected_source_url}]` を付記してください。
 
-【Webスクレイピング取得テキスト】
+【Web・PDF取得テキスト】
 {scraped_content}
 """
             try:
@@ -303,7 +335,6 @@ with left_col:
                 
                 ai_output = response.text.strip()
                 
-                # エディタ本文の指定セクション末尾にAI抽出結果を挿入する処理
                 current_text = st.session_state.karte_content
                 target_heading = selected_pillar
                 
@@ -313,11 +344,10 @@ with left_col:
                 else:
                     updated_text = f"{current_text}\n\n{target_heading}\n{ai_output}"
                 
-                # セッション状態を更新
                 st.session_state.karte_content = updated_text
                 st.session_state.karte_editor = updated_text
                 
-                st.success("✨ 自動取得・要約した内容をエディタへ直接反映しました！")
+                st.success("✨ 深層データを抽出してエディタへ反映しました！")
                 st.rerun()
 
             except Exception as e:
@@ -329,7 +359,6 @@ with left_col:
 with right_col:
     st.header("📝 原稿リアルタイムエディタ")
 
-    # リアルタイムテキストエリア
     edited_text = st.text_area(
         "カルテ本文（Markdown形式）",
         value=st.session_state.karte_content,
@@ -340,7 +369,6 @@ with right_col:
 
     st.markdown("---")
     
-    # 出力・保存アクション
     c1, c2 = st.columns([1, 1])
     with c1:
         st.download_button(
@@ -352,4 +380,4 @@ with right_col:
         )
     with c2:
         word_count = len(st.session_state.karte_content.replace("\n", "").replace(" ", ""))
-        st.metric(label="現在の文字数", value=f"{word_count} 字 / 目安3,000字") 
+        st.metric(label="現在の文字数", value=f"{word_count} 字 / 目安3,000字")
