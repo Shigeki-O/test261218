@@ -1,0 +1,190 @@
+import os
+import streamlit as st
+from google import genai
+from google.genai import types
+
+# ---------------------------------------------------------
+# 画面設定
+# ---------------------------------------------------------
+st.set_page_config(
+    page_title="選挙区カルテ作成アシスタント",
+    page_icon="🗳️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# ---------------------------------------------------------
+# Gemini API クライアント初期化
+# ---------------------------------------------------------
+api_key = os.environ.get("GEMINI_API_KEY")
+client = genai.Client(api_key=api_key) if api_key else None
+
+# ---------------------------------------------------------
+# デフォルトテンプレートの定義（4つの柱に基づく構成）
+# ---------------------------------------------------------
+DEFAULT_TEMPLATE = """# 【〇〇区・選挙区カルテ】
+**見出し案：** 路線バス減便にふるさと納税流出…「17会派」の議会はどう動いたか
+**冒頭案：** 東京23区で最大の人口を抱える世田谷区では、多額のふるさと納税流出が続く中、駅周辺の再開発や生活の足となるバスの維持など暮らしの課題が山積している。4月の区長・区議ダブル選で何を選ぶのか。公開資料から区政と議会の4年間を読み解く。
+
+---
+
+## 1. 街の現在地
+- **人口・財政状況**: 人口動態、税収、ふるさと納税流出額など
+- **1票の重み（前回の選挙結果）**:
+  - 最下位当選ライン: 〇〇票
+  - 次点との票差: 〇〇票
+
+## 2. 暮らしと交通の困りごと
+- **駅前再開発・まちづくり**: 
+- **地域交通・路線バスの状況**: 
+- **子育て・介護・生活課題**: 
+
+## 3. 首長と行政の4年間
+- **4年前の公約達成度**: 
+- **隣接自治体とのサービス比較**: 
+- **3つの火種（大型事業・パブコメ・監査請求等）**:
+  1. 【火種1】
+  2. 【火種2】
+  3. 【火種3】
+
+## 4. 議会のリアル（保存版データ）
+- **会派の動き（分裂・合流の4年間）**: 
+- **重要議案の賛否対立構造**: 
+- **住民請願・陳情の扱い**: 
+- **情報公開度評価**: 議事録・賛否一覧の公開状況（非公開・遅延項目があれば明記）
+"""
+
+# ---------------------------------------------------------
+# セッション状態の初期化
+# ---------------------------------------------------------
+if "karte_content" not in st.session_state:
+    st.session_state.karte_content = DEFAULT_TEMPLATE
+
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
+
+# ---------------------------------------------------------
+# サイドバー設定
+# ---------------------------------------------------------
+with st.sidebar:
+    st.title("⚙️ 設定・操作")
+    target_city = st.selectbox(
+        "対象自治体を選択",
+        ["世田谷区", "相模原市", "流山市", "渋谷区", "大田区", "北区", "豊島区", "その他（直接入力）"]
+    )
+    if target_city == "その他（直接入力）":
+        target_city = st.text_input("自治体名を入力", value="〇〇市")
+
+    st.markdown("---")
+    if st.button("🔄 テンプレートを初期状態に戻す"):
+        st.session_state.karte_content = DEFAULT_TEMPLATE.replace("〇〇区", target_city).replace("〇〇市", target_city)
+        st.success("テンプレートをリセットしました")
+
+    st.markdown("---")
+    st.markdown("### 💡 役割分担ガイド")
+    st.caption("**デジ編**: AIで資料を解析し、たたき台を作成")
+    st.caption("**各支局**: 肌感覚とのズレ・事実関係の目利きと仕上げ")
+
+# ---------------------------------------------------------
+# メイン画面（左右2カラム）
+# ---------------------------------------------------------
+left_col, right_col = st.columns([1, 1])
+
+# =========================================================
+# 【左ペイン】データ収集・AIアシスタント
+# =========================================================
+with left_col:
+    st.header("💡 AI抽出アシスタント")
+    
+    if not api_key:
+        st.warning("⚠️ `GEMINI_API_KEY` 環境変数が設定されていません。AI自動抽出機能を使用するにはAPIキーを設定してください。")
+
+    selected_pillar = st.radio(
+        "作業セクションを選択",
+        [
+            "① 街の現在地（人口・財政・最下位票差）",
+            "② 暮らしと交通の困りごと（再開発・バス減便等）",
+            "③ 首長と行政の4年間（公約・隣接比較・3つの火種）",
+            "④ 議会のリアル（会派変遷・議案賛否・情報公開度）"
+        ],
+        horizontal=False
+    )
+
+    source_text = st.text_area(
+        "公開資料・議事録・パブコメ・選挙結果等のテキストを貼り付け",
+        height=200,
+        placeholder="自治体のHPや議事録、ニュース記事、選挙結果などのテキストを入力してください..."
+    )
+
+    col_btn1, col_btn2 = st.columns([1, 1])
+    with col_btn1:
+        generate_btn = st.button("🤖 AIで要点を抽出・要約", use_container_width=True)
+
+    if generate_btn and source_text and client:
+        with st.spinner("資料を解析して要素を抽出中..."):
+            prompt = f"""
+あなたは新聞社の優秀なデジタル編集部記者です。
+以下の公開資料・一次情報から、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
+
+【対象セクション】
+{selected_pillar}
+
+【重視すべき視点】
+- 「誰に入れるか」の前に「街で今、何を決める選挙なのか」を読者が理解できる内容にする
+- 数値データ（人口、財政、最下位当選票差など）は正確に抜粋する
+- 住民目線での暮らしの課題（交通、再開発など）と行政・議会の動きを紐付ける
+- 対立点がある場合は賛否双方の根拠を客観的に整理する
+
+【入力資料】
+{source_text}
+"""
+            try:
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.2,
+                    )
+                )
+                st.session_state.latest_result = response.text
+                st.session_state.chat_history.append({"role": "AI", "content": response.text})
+            except Exception as e:
+                st.error(f"APIエラーが発生しました: {e}")
+
+    # 抽出結果の表示と反映オプション
+    if "latest_result" in st.session_state and st.session_state.latest_result:
+        st.markdown("### 📝 AI抽出結果")
+        st.info(st.session_state.latest_result)
+        
+        st.caption("※ 上記の結果を元に、右側のエディタに直接加筆・補正してください。")
+
+# =========================================================
+# 【右ペイン】選挙区カルテ リアルタイムエディタ
+# =========================================================
+with right_col:
+    st.header("📝 原稿リアルタイムエディタ")
+
+    # リアルタイムテキストエリア
+    edited_text = st.text_area(
+        "カルテ本文（Markdown形式）",
+        value=st.session_state.karte_content,
+        height=600,
+        key="karte_editor"
+    )
+    st.session_state.karte_content = edited_text
+
+    st.markdown("---")
+    
+    # 出力・保存アクション
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        st.download_button(
+            label="📥 Markdown形式で保存",
+            data=st.session_state.karte_content,
+            file_name=f"{target_city}_選挙区カルテ.md",
+            mime="text/markdown",
+            use_container_width=True
+        )
+    with c2:
+        word_count = len(st.session_state.karte_content.replace("\n", "").replace(" ", ""))
+        st.metric(label="現在の文字数", value=f"{word_count} 字 / 目安3,000字")
