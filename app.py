@@ -20,7 +20,41 @@ api_key = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
 
 # ---------------------------------------------------------
-# デフォルトテンプレートの定義（4つの柱に基づく構成）
+# 自治体・議会 URL マスタ
+# ---------------------------------------------------------
+CITY_URL_MASTER = {
+    "世田谷区": {
+        "official": "https://www.city.setagaya.lg.jp/",
+        "assembly": "https://www.city.setagaya.lg.jp/gikai/"
+    },
+    "相模原市": {
+        "official": "https://www.city.sagamihara.kanagawa.jp/",
+        "assembly": "http://www.sagamihara-citygikai.jp/"
+    },
+    "流山市": {
+        "official": "https://www.city.nagareyama.chiba.jp/",
+        "assembly": "https://www.city.nagareyama.chiba.jp/gikai/"
+    },
+    "渋谷区": {
+        "official": "https://www.city.shibuya.tokyo.jp/",
+        "assembly": "https://smart.g2k.jp/shibuya_gikai/"
+    },
+    "大田区": {
+        "official": "https://www.city.ota.tokyo.jp/",
+        "assembly": "https://www.city.ota.tokyo.jp/gikai/"
+    },
+    "北区": {
+        "official": "https://www.city.kita.tokyo.jp/",
+        "assembly": "https://www.city.kita.tokyo.jp/gikai/"
+    },
+    "豊島区": {
+        "official": "https://www.city.toshima.lg.jp/",
+        "assembly": "https://www.city.toshima.lg.jp/gikai/"
+    }
+}
+
+# ---------------------------------------------------------
+# デフォルトテンプレートの定義
 # ---------------------------------------------------------
 DEFAULT_TEMPLATE = """# 【〇〇区・選挙区カルテ】
 **見出し案：** 路線バス減便にふるさと納税流出…「17会派」の議会はどう動いたか
@@ -67,10 +101,16 @@ with st.sidebar:
     st.title("⚙️ 設定・操作")
     target_city = st.selectbox(
         "対象自治体を選択",
-        ["世田谷区", "相模原市", "流山市", "渋谷区", "大田区", "北区", "豊島区", "その他（直接入力）"]
+        list(CITY_URL_MASTER.keys()) + ["その他（手動入力）"]
     )
-    if target_city == "その他（直接入力）":
+    
+    custom_official_url = ""
+    custom_assembly_url = ""
+    
+    if target_city == "その他（手動入力）":
         target_city = st.text_input("自治体名を入力", value="〇〇市")
+        custom_official_url = st.text_input("自治体公式HP URL", value="https://")
+        custom_assembly_url = st.text_input("自治体議会HP URL", value="https://")
 
     st.markdown("---")
     if st.button("🔄 テンプレートを初期状態に戻す"):
@@ -82,7 +122,7 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("### 💡 役割分担ガイド")
-    st.caption("**デジ編**: AIで資料を解析し、要約と出典を原稿に自動反映")
+    st.caption("**デジ編**: 提示URL・資料を基にAIで要約と出典を自動作成")
     st.caption("**各支局**: 肌感覚とのズレ・事実関係の目利きと仕上げ")
 
 # ---------------------------------------------------------
@@ -91,13 +131,51 @@ with st.sidebar:
 left_col, right_col = st.columns([1, 1])
 
 # =========================================================
-# 【左ペイン】データ収集・AIアシスタント
+# 【左ペイン】データ収集・URL候補提示・AIアシスタント
 # =========================================================
 with left_col:
     st.header("💡 AI抽出・要約アシスタント")
     
     if not api_key:
         st.warning("⚠️ `GEMINI_API_KEY` が設定されていません。")
+
+    # 選択された自治体の候補URLを取得
+    if target_city in CITY_URL_MASTER:
+        official_url = CITY_URL_MASTER[target_city]["official"]
+        assembly_url = CITY_URL_MASTER[target_city]["assembly"]
+    else:
+        official_url = custom_official_url
+        assembly_url = custom_assembly_url
+
+    st.markdown(f"### 📍 **{target_city}** の推奨参照URL")
+    
+    # ユーザーがどの公式URLを参照元にするか選択するラジオボタン
+    url_option = st.radio(
+        "出典URLとして選択（クリックして該当サイトを開けます）",
+        [
+            f"🏛️ 自治体公式Webサイト: {official_url}",
+            f"🏛️ 議会公式Webサイト: {assembly_url}",
+            "🔗 その他の個別ページURL（下で入力）"
+        ]
+    )
+
+    # 選択されたURL文字列の抽出処理
+    selected_source_url = ""
+    if "自治体公式Webサイト" in url_option:
+        selected_source_url = official_url
+    elif "議会公式Webサイト" in url_option:
+        selected_source_url = assembly_url
+    
+    # 手動入力が選択された場合
+    if "その他の個別ページURL" in url_option:
+        selected_source_url = st.text_input(
+            "個別ページ/議事録PDFのURLを入力",
+            placeholder="https://..."
+        )
+
+    st.caption(f"現在の選択出典URL: [{selected_source_url}]({selected_source_url})")
+
+    st.markdown("---")
 
     selected_pillar = st.selectbox(
         "反映先のセクションを選択",
@@ -109,39 +187,40 @@ with left_col:
         ]
     )
 
-    source_url = st.text_input(
-        "🔗 出典URL または 資料名・議事録名",
-        placeholder="例: https://www.city.setagaya.lg.jp/... または 2026年第3回定例会議事録"
-    )
-
     source_text = st.text_area(
-        "📄 公開資料・議事録・パブコメ・選挙結果等のテキスト",
-        height=220,
-        placeholder="自治体HPや議事録、ニュース記事、選挙結果などのテキストを貼り付けてください..."
+        "📄 上記Webサイト（配下ページ含む）から取得したテキスト",
+        height=200,
+        placeholder="指定URLまたはその配下ページから取得したテキストをコピー＆ペーストしてください..."
     )
 
     generate_btn = st.button("🤖 要約抽出して右側エディタに自動反映", type="primary", use_container_width=True)
 
     if generate_btn and source_text and client:
         with st.spinner("資料を解析してエディタに反映中..."):
-            url_info = f"\n出典URL/資料名: {source_url}" if source_url else "\n出典URL/資料名: 未指定"
             
+            # 厳格な情報ソース限定指示（Strict Grounding）を含めたプロンプト
             prompt = f"""
-あなたは新聞社の優秀なデジタル編集部記者です。
-以下の公開資料・一次情報から、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
+あなたは新聞社の厳格な事実確認を行うデジタル編集部記者です。
+以下の「提示資料テキスト」のみを唯一の根拠として、「{target_city}」の選挙区カルテ用の要点を抽出・整理してください。
+
+【最重要ルール（厳守）】
+1. **情報源の完全限定**:
+   抽出内容は、以下に提示する【入力資料】のテキスト内に直接書かれている事実・数値のみを使用してください。
+   あなたの一般的な知識、外部Web検索結果、予測、推測による補完は絶対に禁止します。
+2. **未記載事項の扱い**:
+   【対象セクション】に関する情報が【入力資料】に含まれていない場合は、決して捏造や推測をせず、「※提示資料内に該当記述なし」と明確に記載してください。
+3. **正確な数値と客観性**:
+   人口、財政、票差などの数値はテキスト内の表記を厳密に引用してください。
 
 【対象セクション】
 {selected_pillar}
 
-【重視すべき視点】
-- 「誰に入れるか」の前に「街で今、何を決める選挙なのか」を読者が理解できる内容にする
-- 数値データ（人口、財政、最下位当選票差など）は正確に抜粋する
-- 住民目線での暮らしの課題（交通、再開発など）と行政・議会の動きを紐付ける
-- 対立点がある場合は賛否双方の根拠を客観的に整理する
+【指定出典URL】
+{selected_source_url if selected_source_url else '未指定'}
 
-【出力フォーマット要求】
+【出力フォーマット】
 - 箇条書きで分かりやすく整理してください。
-- 末尾に必ず `[出典: {source_url if source_url else '一次資料'}]` を付記してください。
+- 各項目の末尾または全体の末尾に必ず `[出典: {selected_source_url if selected_source_url else '提示資料'}]` を付記してください。
 
 【入力資料】
 {source_text}
@@ -151,7 +230,7 @@ with left_col:
                     model="gemini-3.5-flash-lite",
                     contents=prompt,
                     config=types.GenerateContentConfig(
-                        temperature=0.2,
+                        temperature=0.0,  # 厳密性を高めるためランダム性を排除
                     )
                 )
                 
@@ -162,18 +241,16 @@ with left_col:
                 target_heading = selected_pillar
                 
                 if target_heading in current_text:
-                    # 対象セクションの見出しの下に挿入
                     parts = current_text.split(target_heading, 1)
                     updated_text = f"{parts[0]}{target_heading}\n{ai_output}\n\n{parts[1].lstrip()}"
                 else:
-                    # 見出しが見つからない場合は末尾に追記
                     updated_text = f"{current_text}\n\n{target_heading}\n{ai_output}"
                 
                 # セッション状態を更新
                 st.session_state.karte_content = updated_text
                 st.session_state.karte_editor = updated_text
                 
-                st.success("✨ エディタに要約と出典を反映しました！")
+                st.success("✨ 厳格な根拠に基づきエディタへ反映しました！")
                 st.rerun()
 
             except Exception as e:
